@@ -1,0 +1,5 @@
+# Fedora Atomic preview (3.2.0)
+
+Experimental support for official Fedora Atomic desktops, Fedora 41+, booted via OSTree and UEFI GRUB, with a separate ext4 `/boot` and the static `user.cfg` hook before `blscfg`. Unlock the GUI for root-side verification. Unsupported configurations remain read-only. Bazzite retains its existing backend.
+
+The helper saves only `/boot/grub2/user.cfg`, preserves existing content outside the final managed block, validates the candidate using grub2-script-check, creates a separate backup, and attempts to restore the original mount mode. Themes must be installed under `/boot/grub2/themes`. No `grub2-mkconfig`, EFI writes, deployment defaults, custom BLS entries, or kernel argument changes are supported for Atomic. The preview does not guarantee graphical output on all firmware/Secure Boot configurations. Test first on non-critical hardware; the CI smoke test cannot exercise real bootloader writes. Backups restore user.cfg, not theme assets or OSTree deployments.

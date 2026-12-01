@@ -5,6 +5,7 @@ use std::path::Path;
 pub enum Family {
     Bazzite,
     Fedora,
+    FedoraAtomic,
     Debian,
     Arch,
     Suse,
@@ -16,6 +17,7 @@ impl Family {
         match self {
             Self::Bazzite => "bazzite",
             Self::Fedora => "fedora",
+            Self::FedoraAtomic => "fedora-atomic",
             Self::Debian => "debian",
             Self::Arch => "arch",
             Self::Suse => "suse",
@@ -26,7 +28,7 @@ impl Family {
         match self {
             Self::Bazzite if efi => "/etc/grub2-efi.cfg",
             Self::Bazzite => "/etc/grub2.cfg",
-            Self::Fedora | Self::Suse => "/boot/grub2/grub.cfg",
+            Self::Fedora | Self::FedoraAtomic | Self::Suse => "/boot/grub2/grub.cfg",
             Self::Debian | Self::Arch => "/boot/grub/grub.cfg",
             Self::ReadOnly => "",
         }
@@ -35,12 +37,12 @@ impl Family {
         match self {
             Self::Bazzite | Self::Fedora | Self::Suse => "grub2-mkconfig",
             Self::Debian | Self::Arch => "grub-mkconfig",
-            Self::ReadOnly => "",
+            Self::ReadOnly | Self::FedoraAtomic => "",
         }
     }
     pub fn theme_root(self) -> &'static str {
         match self {
-            Self::Bazzite | Self::Fedora | Self::Suse => "/boot/grub2/themes",
+            Self::Bazzite | Self::Fedora | Self::FedoraAtomic | Self::Suse => "/boot/grub2/themes",
             Self::Debian | Self::Arch => "/boot/grub/themes",
             Self::ReadOnly => "",
         }
@@ -48,6 +50,7 @@ impl Family {
     pub fn backup_root(self) -> &'static str {
         match self {
             Self::Bazzite => "/var/lib/bazzite-grub-studio/backups",
+            Self::FedoraAtomic => "/var/lib/grub-studio-universal/atomic-backups",
             _ => "/var/lib/grub-studio-universal/backups",
         }
     }
@@ -86,6 +89,8 @@ pub fn parse_os_release(text: &str) -> BTreeMap<String, String> {
 pub fn select_family(info: &BTreeMap<String, String>, bazzite_helper: bool, ostree: bool) -> Family {
     let id = info.get("ID").map(String::as_str).unwrap_or("").to_ascii_lowercase();
     let variant = info.get("VARIANT_ID").map(String::as_str).unwrap_or("").to_ascii_lowercase();
+    if id == "fedora" && ostree && ["kinoite", "silverblue", "sericea", "onyx", "sway-atomic", "budgie-atomic", "cosmic-atomic"].contains(&variant.as_str())
+        && info.get("VERSION_ID").and_then(|v| v.parse::<u32>().ok()).is_some_and(|v| v >= 41) { return Family::FedoraAtomic; }
     if ["silverblue", "kinoite", "sericea", "onyx", "sway-atomic", "aeon", "kalpa", "microos", "coreos"]
         .contains(&variant.as_str()) { return Family::ReadOnly; }
     if ostree && id != "bazzite" { return Family::ReadOnly; }
@@ -132,7 +137,9 @@ pub fn profile_from_evidence(info: &BTreeMap<String, String>, family: Family,
     let mut reasons = Vec::new();
     if family == Family::ReadOnly { reasons.push("Unsupported or atomic distribution: review only".into()); }
     if family != Family::ReadOnly && !target_exists { reasons.push(format!("GRUB configuration not found: {}", family.target(efi))); }
-    if family != Family::ReadOnly && !generator_exists { reasons.push(format!("GRUB generator not found: {}", family.generator())); }
+    if family == Family::FedoraAtomic && !generator_exists { reasons.push("Static GRUB hook/BLS or required tools not verified; unlock to inspect".into()); }
+    else if family != Family::ReadOnly && !generator_exists { reasons.push(format!("GRUB generator not found: {}", family.generator())); }
+    if family == Family::FedoraAtomic && !efi { reasons.push("Fedora Atomic preview requires UEFI".into()); }
     if bootloader == "other" { reasons.push("Current UEFI entry uses another bootloader".into()); }
     if efi && bootloader == "unknown" {
         reasons.push("Active UEFI bootloader could not be verified as GRUB".into());
@@ -174,6 +181,70 @@ pub fn rewrite_grub_config(original: &str, updates: &BTreeMap<&str, String>) -> 
         if !value.is_empty() { text.push_str(&format!("{key}=\"{value}\"\n")); }
     }
     text
+}
+
+pub const ATOMIC_BEGIN: &str = "# BEGIN GRUB STUDIO ATOMIC v1";
+pub const ATOMIC_END: &str = "# END GRUB STUDIO ATOMIC v1";
+
+pub fn atomic_hook_valid(text: &str) -> bool {
+    let lines: Vec<_> = text.lines().map(str::trim).collect();
+    matches!((lines.iter().position(|l| *l == "source ${prefix}/user.cfg"), lines.iter().position(|l| *l == "blscfg")), (Some(a), Some(b)) if a < b)
+}
+pub fn atomic_theme_path(value: &str) -> bool {
+    value.is_empty() || (value.starts_with("/boot/grub2/themes/") && valid_theme_path(value))
+}
+pub fn atomic_config(text: &str) -> BTreeMap<String, String> {
+    let mut values = BTreeMap::new();
+    let mut managed = false;
+    for line in text.lines() {
+        if line == ATOMIC_BEGIN { managed = true; continue; }
+        if line == ATOMIC_END { break; }
+        if !managed { continue; }
+        for (prefix, key) in [("set timeout=", "GRUB_TIMEOUT"), ("set timeout_style=", "GRUB_TIMEOUT_STYLE"), ("set gfxmode=", "GRUB_GFXMODE"), ("# theme-path=", "GRUB_THEME")] {
+            if let Some(value) = line.strip_prefix(prefix) { values.insert(key.into(), value.into()); }
+        }
+    }
+    values
+}
+pub fn atomic_settings(original: &str, timeout: &str, style: &str, gfx: &str, theme: &str, fonts: &[String]) -> Result<String, String> {
+    if !valid_timeout(timeout) || !valid_style(style) || !valid_resolution(gfx) || !atomic_theme_path(theme) {
+        return Err("Invalid Atomic GRUB setting (theme must be under /boot/grub2/themes)".into());
+    }
+    let starts = original.lines().filter(|l| *l == ATOMIC_BEGIN).count();
+    let ends = original.lines().filter(|l| *l == ATOMIC_END).count();
+    let prior = match (starts, ends) {
+        (0, 0) => original,
+        (1, 1) => {
+            let start = original.find(ATOMIC_BEGIN).ok_or("Missing managed start")?;
+            let end = original.find(ATOMIC_END).ok_or("Missing managed end")?;
+            if end < start || !original[end + ATOMIC_END.len()..].trim().is_empty() {
+                return Err("Malformed or non-final managed Atomic block; refusing to overwrite".into());
+            }
+            &original[..start]
+        }
+        _ => return Err("Ambiguous Atomic managed block; refusing to overwrite".into()),
+    };
+    let mut out = prior.to_string();
+    if !out.is_empty() && !out.ends_with('\n') { out.push('\n'); }
+    out.push_str(&format!("{ATOMIC_BEGIN}\nset timeout_style={style}\nset timeout={timeout}\nset gfxmode={gfx}\n# theme-path={theme}\n"));
+    out.push_str("unset theme\n");
+    if !theme.is_empty() || gfx != "auto" {
+        out.push_str("insmod all_video\ninsmod gfxterm\n");
+        for font in fonts {
+            if !valid_simple_name(font) || !font.ends_with(".pf2") || theme.is_empty() { return Err("Invalid theme font name".into()); }
+            let relative = theme.strip_prefix("/boot/grub2/").ok_or("Invalid Atomic theme")?.strip_suffix("theme.txt").ok_or("Invalid Atomic theme")?;
+            out.push_str(&format!("loadfont ${{prefix}}/{relative}{font}\n"));
+        }
+        out.push_str("if terminal_output gfxterm; then\n");
+        if !theme.is_empty() {
+            let relative = theme.strip_prefix("/boot/grub2/").ok_or("Invalid Atomic theme")?;
+            out.push_str(&format!("  insmod gfxmenu\n  insmod png\n  insmod jpeg\n  insmod tga\n  set theme=${{prefix}}/{relative}\n  export theme\n"));
+        }
+        out.push_str("fi\n");
+    }
+    out.push_str(ATOMIC_END);
+    out.push('\n');
+    Ok(out)
 }
 
 pub fn valid_timeout(value: &str) -> bool {
@@ -307,7 +378,23 @@ mod tests {
         assert_eq!(select_family(&parse_os_release("ID=cachyos"), false, false), Family::Arch);
         assert_eq!(select_family(&parse_os_release("ID=ubuntu"), false, false), Family::Debian);
         assert_eq!(select_family(&parse_os_release("ID=fedora\nVARIANT_ID=kinoite"), false, true), Family::ReadOnly);
+        assert_eq!(select_family(&parse_os_release("ID=fedora\nVARIANT_ID=kinoite\nVERSION_ID=45"), false, true), Family::FedoraAtomic);
+        assert!(!profile_from_evidence(&release, Family::FedoraAtomic, true, "grub", true, false).writable);
         assert!(!profile_from_evidence(&release, Family::Bazzite, true, "unknown", true, true).writable);
+    }
+    #[test]
+    fn atomic_managed_settings_are_isolated() {
+        let cfg = atomic_settings("# user settings\n", "10", "menu", "auto", "/boot/grub2/themes/legion/theme.txt", &["font.pf2".into()]).unwrap();
+        assert!(cfg.contains("set theme=${prefix}/themes/legion/theme.txt"));
+        assert_eq!(atomic_config(&cfg)["GRUB_TIMEOUT"], "10");
+        let next = atomic_settings(&cfg, "5", "menu", "auto", "", &[]).unwrap();
+        assert!(next.starts_with("# user settings\n"));
+        assert_eq!(next.matches(ATOMIC_BEGIN).count(), 1);
+        assert!(next.contains("unset theme"));
+        assert!(atomic_settings(&cfg, "5", "menu", "auto", "/usr/share/grub/themes/a/theme.txt", &[]).is_err());
+        assert!(atomic_settings(&format!("{cfg}set default=1\n"), "5", "menu", "auto", "", &[]).is_err());
+        assert!(atomic_hook_valid("source ${prefix}/user.cfg\nblscfg\n"));
+        assert!(!atomic_hook_valid("blscfg\nsource ${prefix}/user.cfg\n"));
     }
     #[test]
     fn bootloader_detection() {

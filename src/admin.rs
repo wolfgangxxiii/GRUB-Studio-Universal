@@ -1,7 +1,7 @@
 //! Privileged, tightly allowlisted operations; GUI code never runs as root.
 //! The system profile is verified again INSIDE the root helper before every write.
 use crate::core::{self, Family, Profile};
-use crate::inspect::{self, CONFIG, MANIFEST, MENU_SCRIPT};
+use crate::inspect::{self, CONFIG, ATOMIC_CONFIG, MANIFEST, MENU_SCRIPT};
 use std::collections::BTreeMap;
 use std::fs::{self, File, OpenOptions};
 use std::io::Write;
@@ -89,8 +89,15 @@ fn supported_profile() -> AdminResult<Profile> {
     let p = inspect::profile();
     if !p.writable { return Err(format!("GRUB is read-only: {}", p.reasons.join("; "))); }
     if p.family == Family::ReadOnly { return Err("Unknown boot profile".into()) }
-    safe_dir(Path::new("/etc/default"))?;
-    safe_file(Path::new(CONFIG))?;
+    if p.family == Family::FedoraAtomic {
+        safe_dir(Path::new("/boot/grub2"))?;
+        safe_file(Path::new(ATOMIC_CONFIG))?;
+        let meta = fs::metadata("/boot/grub2").map_err(|e| error("Cannot check Atomic GRUB directory", e))?;
+        if meta.uid() != 0 || meta.mode() & 0o022 != 0 { return Err("Atomic GRUB directory is not protected".into()); }
+    } else {
+        safe_dir(Path::new("/etc/default"))?;
+        safe_file(Path::new(CONFIG))?;
+    }
     // Root-side check: never use a stale profile from the unprivileged UI.
     if fs::symlink_metadata(p.family.target(p.efi)).is_err() {
         return Err("Expected GRUB target is missing".into())
@@ -113,28 +120,42 @@ fn resolved_grub_target(p: &Profile) -> AdminResult<PathBuf> {
     Ok(resolved)
 }
 
-struct BootMount(bool);
+struct BootMount(u8); // 0: unchanged, 1: Bazzite helper, 2: Atomic remount
 impl BootMount {
     fn new(p: &Profile) -> AdminResult<Self> {
         if p.family == Family::Bazzite {
             let helper = "/usr/libexec/bazzite-boot-remount";
             if !Path::new(helper).is_file() { return Err("Bazzite boot remount helper unavailable".into()) }
             run_success("bash", &["-c", "source /usr/libexec/bazzite-boot-remount; remount_boot_rw"])?;
-            Ok(Self(true))
-        } else { Ok(Self(false)) }
+            Ok(Self(1))
+        } else if p.family == Family::FedoraAtomic {
+            let opts = inspect::run_capture("findmnt", &["-n", "-M", "/boot", "-o", "OPTIONS"]).ok_or("Cannot inspect /boot mount")?;
+            if opts.trim().split(',').any(|v| v == "ro") {
+                run_success("mount", &["-o", "remount,rw", "/boot"])?;
+                Ok(Self(2))
+            } else if opts.trim().split(',').any(|v| v == "rw") { Ok(Self(0)) }
+            else { Err("Unrecognized /boot mount state".into()) }
+        } else { Ok(Self(0)) }
+    }
+}
+impl BootMount {
+    fn finish(&mut self) -> AdminResult<()> {
+        match self.0 {
+            1 => run_success("bash", &["-c", "source /usr/libexec/bazzite-boot-remount; remount_boot_ro"])?,
+            2 => run_success("mount", &["-o", "remount,ro", "/boot"])?,
+            _ => {}
+        }
+        self.0 = 0;
+        Ok(())
     }
 }
 impl Drop for BootMount {
     fn drop(&mut self) {
-        if self.0 {
-            match run_success("bash", &["-c", "source /usr/libexec/bazzite-boot-remount; remount_boot_ro"]) {
-                Ok(_) => self.0 = false,
-                Err(e) => eprintln!("CRITICAL: could not remount /boot read-only: {e}"),
-            }
-        }
+        if let Err(e) = self.finish() { eprintln!("CRITICAL: could not remount /boot read-only: {e}"); }
     }
 }
 fn regen(p: &Profile) -> AdminResult<()> {
+    if p.family == Family::FedoraAtomic { return Err("Static Atomic GRUB must never be regenerated".into()); }
     let _mount = BootMount::new(p)?;
     let target = resolved_grub_target(p)?;
     let old_mode = fs::metadata(&target).map_err(|e| error("Cannot inspect GRUB output", e))?
@@ -189,6 +210,10 @@ fn backup(p: &Profile) -> AdminResult<PathBuf> {
     let dir = base.join(format!("{stamp}-{}", std::process::id()));
     fs::create_dir(&dir).map_err(|e| error("Cannot create backup", e))?;
     fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).map_err(|e| error("Cannot protect backup dir", e))?;
+    if p.family == Family::FedoraAtomic {
+        copy_regular_if_exists(Path::new(ATOMIC_CONFIG), &dir.join("user.orig"), &dir.join("user.missing"))?;
+        return Ok(dir);
+    }
     copy_regular_if_exists(Path::new(CONFIG), &dir.join("grub.orig"), &dir.join("grub.missing"))?;
     copy_regular_if_exists(Path::new(MENU_SCRIPT), &dir.join("custom.orig"), &dir.join("custom.missing"))?;
     copy_regular_if_exists(Path::new(MANIFEST), &dir.join("entries.orig"), &dir.join("entries.missing"))?;
@@ -253,7 +278,55 @@ fn transactional(p: &Profile, update: impl FnOnce() -> AdminResult<()>, menu: bo
     Ok(format!("Changes saved. Backup: {}", saved.display()))
 }
 
+fn atomic_restore_user(saved: &Path) -> AdminResult<()> {
+    restore_one(saved, "user.orig", "user.missing", Path::new(ATOMIC_CONFIG), 0o600)?;
+    if safe_file(Path::new(ATOMIC_CONFIG))? { run_success("restorecon", &[ATOMIC_CONFIG])?; }
+    File::open("/boot/grub2").and_then(|f| f.sync_all()).map_err(|e| error("Cannot sync Atomic GRUB directory", e))
+}
+fn atomic_write_user(contents: &str) -> AdminResult<()> {
+    let target = Path::new(ATOMIC_CONFIG);
+    let temp = temp_file_path(target)?;
+    let result = (|| {
+        let mut file = OpenOptions::new().write(true).create_new(true).mode(0o600)
+            .open(&temp).map_err(|e| error("Cannot create Atomic staging file", e))?;
+        file.write_all(contents.as_bytes()).map_err(|e| error("Cannot write Atomic staging file", e))?;
+        file.sync_all().map_err(|e| error("Cannot sync Atomic staging file", e))?;
+        run_success("grub2-script-check", &[temp.to_str().ok_or("Invalid staging path")?])?;
+        fs::rename(&temp, target).map_err(|e| error("Cannot install Atomic user.cfg", e))?;
+        run_success("restorecon", &[ATOMIC_CONFIG])?;
+        File::open("/boot/grub2").and_then(|f| f.sync_all()).map_err(|e| error("Cannot sync Atomic GRUB directory", e))
+    })();
+    if result.is_err() { let _ = fs::remove_file(&temp); }
+    result
+}
+fn atomic_apply(p: &Profile, timeout: &str, style: &str, gfx: &str, theme: &str) -> AdminResult<String> {
+    if !core::atomic_theme_path(theme) { return Err("Install the theme under /boot/grub2/themes first".into()); }
+    let mut fonts = Vec::new();
+    if !theme.is_empty() {
+        let file = Path::new(theme);
+        if !safe_file(file)? || fs::canonicalize(file).ok().as_deref() != Some(file) { return Err("Missing or linked Atomic theme".into()); }
+        let parent = file.parent().ok_or("Theme directory missing")?;
+        for entry in fs::read_dir(parent).map_err(|e| error("Cannot read theme assets", e))? {
+            let entry = entry.map_err(|e| error("Cannot inspect theme asset", e))?;
+            let name = entry.file_name().to_string_lossy().to_string();
+            if name.ends_with(".pf2") && core::valid_simple_name(&name) && entry.file_type().is_ok_and(|t| t.is_file()) { fonts.push(name); }
+        }
+        fonts.sort();
+    }
+    let original = read_existing(Path::new(ATOMIC_CONFIG))?;
+    let new = core::atomic_settings(&original, timeout, style, gfx, theme, &fonts)?;
+    let saved = backup(p)?;
+    let mut mount = BootMount::new(p)?;
+    if let Err(e) = atomic_write_user(&new) {
+        let reverted = atomic_restore_user(&saved);
+        let remount = mount.finish();
+        return Err(format!("Atomic save failed: {e}; rollback: {:?}; remount: {:?}; backup: {}", reverted.err(), remount.err(), saved.display()));
+    }
+    mount.finish().map_err(|e| format!("Atomic configuration saved, but /boot remount failed: {e}. Backup: {}", saved.display()))?;
+    Ok(format!("Atomic user.cfg saved; static GRUB and BLS unchanged. Backup: {}", saved.display()))
+}
 fn apply_settings(p: &Profile, timeout: &str, style: &str, gfx: &str, theme: &str) -> AdminResult<String> {
+    if p.family == Family::FedoraAtomic { return atomic_apply(p, timeout, style, gfx, theme); }
     if !core::valid_timeout(timeout) || !core::valid_style(style) || !core::valid_resolution(gfx)
         || !core::valid_theme_path(theme) { return Err("Invalid GRUB setting".into()) }
     if !theme.is_empty() {
@@ -275,6 +348,7 @@ fn apply_settings(p: &Profile, timeout: &str, style: &str, gfx: &str, theme: &st
     }, false)
 }
 fn apply_default(p: &Profile, value: &str) -> AdminResult<String> {
+    if p.family == Family::FedoraAtomic { return Err("Atomic deployment default is managed by OSTree".into()); }
     if !core::valid_default(value) { return Err("Invalid GRUB default entry ID".into()) }
     if p.family == Family::Bazzite && value != "0" { return Err("Bazzite deployment IDs must not be changed".into()) }
     if value.starts_with("gs-") && !inspect::read_custom_menu().iter().any(|e| e.id==value && e.enabled) {
@@ -352,6 +426,16 @@ fn restore(p: &Profile, name: &str) -> AdminResult<String> {
     let bdir = backup_base(p).join(name);
     safe_dir(&bdir)?;
     let current = backup(p)?;
+    if p.family == Family::FedoraAtomic {
+        let mut mount = BootMount::new(p)?;
+        if let Err(e) = atomic_restore_user(&bdir) {
+            let rollback = atomic_restore_user(&current);
+            let remount = mount.finish();
+            return Err(format!("Atomic restore failed: {e}; rollback: {:?}; remount: {:?}", rollback.err(), remount.err()));
+        }
+        mount.finish()?;
+        return Ok(format!("Restored Atomic user.cfg. Previous state: {}", current.display()));
+    }
     let result = (|| {
         rollback_config(&bdir)?;
         if bdir.join("custom.orig").exists() || bdir.join("custom.missing").exists() {
@@ -416,7 +500,7 @@ fn install_theme(p: &Profile, source: &str, name: &str) -> AdminResult<String> {
     }
     if !source.join("theme.txt").is_file() { return Err("Missing theme.txt".into()) }
     if source.to_string_lossy().len() > 300 { return Err("Source path too long".into()) }
-    let _mount = BootMount::new(p)?;
+    let mut mount = BootMount::new(p)?;
     ensure_owned_dir(root)?;
     let dest = root.join(name);
     if fs::symlink_metadata(&dest).is_ok() { return Err("Theme already installed".into()) }
@@ -429,6 +513,11 @@ fn install_theme(p: &Profile, source: &str, name: &str) -> AdminResult<String> {
         .and_then(|_| fs::rename(&temp, &dest).map_err(|e| error("Cannot install theme", e)));
     if result.is_err() { let _ = fs::remove_dir_all(&temp); }
     result?;
+    if p.family == Family::FedoraAtomic {
+        run_success("restorecon", &["-R", dest.to_str().ok_or("Invalid theme path")?])?;
+        File::open(root).and_then(|f| f.sync_all()).map_err(|e| error("Cannot sync theme directory", e))?;
+    }
+    mount.finish()?;
     Ok(format!("Installed theme {name} ({count} items). Theme was not activated."))
 }
 
