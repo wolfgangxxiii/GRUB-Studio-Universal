@@ -111,24 +111,24 @@ jobs:
         env:
           APPIMAGE_EXTRACT_AND_RUN: "1"
         run: |
-          test -s GRUB-Studio-Universal-v3.1.0-x86_64.AppImage
-          file GRUB-Studio-Universal-v3.1.0-x86_64.AppImage
-          ./GRUB-Studio-Universal-v3.1.0-x86_64.AppImage --version
-          ./GRUB-Studio-Universal-v3.1.0-x86_64.AppImage --self-test
-          sha256sum GRUB-Studio-Universal-v3.1.0-x86_64.AppImage > GRUB-Studio-Universal-v3.1.0-SHA256.txt
+          test -s GRUB-Studio-Universal-v3.2.0-x86_64.AppImage
+          file GRUB-Studio-Universal-v3.2.0-x86_64.AppImage
+          ./GRUB-Studio-Universal-v3.2.0-x86_64.AppImage --version
+          ./GRUB-Studio-Universal-v3.2.0-x86_64.AppImage --self-test
+          sha256sum GRUB-Studio-Universal-v3.2.0-x86_64.AppImage > GRUB-Studio-Universal-v3.2.0-SHA256.txt
       - uses: actions/upload-artifact@v4
         with:
-          name: grub-studio-universal-v3.1.0-release-candidate
+          name: grub-studio-universal-v3.2.0-release-candidate
           path: |
-            GRUB-Studio-Universal-v3.1.0-x86_64.AppImage
-            GRUB-Studio-Universal-v3.1.0-SHA256.txt
+            GRUB-Studio-Universal-v3.2.0-x86_64.AppImage
+            GRUB-Studio-Universal-v3.2.0-SHA256.txt
       - name: Publish downloadable preview release
-        if: github.ref == 'refs/heads/main'
+        if: github.ref == 'refs/heads/main' || github.ref == 'refs/heads/feat/fedora-atomic-3.2.0'
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          if gh release view v3.1.0-rc.1 >/dev/null 2>&1; then
-            gh release upload v3.1.0-rc.1 GRUB-Studio-Universal-v3.1.0-x86_64.AppImage GRUB-Studio-Universal-v3.1.0-SHA256.txt --clobber
+          if gh release view v3.2.0-rc.1 >/dev/null 2>&1; then
+            gh release upload v3.2.0-rc.1 GRUB-Studio-Universal-v3.2.0-x86_64.AppImage GRUB-Studio-Universal-v3.2.0-SHA256.txt --clobber
           else
-            gh release create v3.1.0-rc.1 GRUB-Studio-Universal-v3.1.0-x86_64.AppImage GRUB-Studio-Universal-v3.1.0-SHA256.txt --title 'GRUB Studio Universal 3.1.0 — UI refresh' --notes 'Visual refresh based on the Bazzite Plasmoid Updater GUI design: consistent action buttons and navigation, icon-enhanced dashboard, richer About page with links, and KDE Plasma accent-color integration with libadwaita fallback. All seven languages remain supported. Existing GRUB, EFI, backup and theme import functionality is preserved. CI runs GTK layout and appearance smoke tests and builds the AppImage; privileged bootloader changes require validation on real hardware.' --prerelease --target "$GITHUB_SHA"
+            gh release create v3.2.0-rc.1 GRUB-Studio-Universal-v3.2.0-x86_64.AppImage GRUB-Studio-Universal-v3.2.0-SHA256.txt --title 'GRUB Studio Universal 3.2.0 — Fedora Atomic preview' --notes 'Experimental Fedora Atomic support for verified UEFI static GRUB on a separate ext4 /boot. Uses user.cfg, preserves BLS and avoids grub2-mkconfig. Requires real hardware validation before stable release.' --prerelease --target "$GITHUB_SHA"
           fi

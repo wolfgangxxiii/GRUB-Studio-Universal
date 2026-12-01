@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 pub const CONFIG: &str = "/etc/default/grub";
+pub const ATOMIC_CONFIG: &str = "/boot/grub2/user.cfg";
 pub const MANIFEST: &str = "/etc/grub-studio-universal/entries.tsv";
 pub const MENU_SCRIPT: &str = "/etc/grub.d/42_grub-studio";
 
@@ -28,7 +29,7 @@ pub struct Snapshot {
 pub fn program_path(name: &str) -> Option<PathBuf> {
     if !["pkexec", "grub-mkconfig", "grub2-mkconfig", "grub-script-check",
         "grub2-script-check", "grub2-editenv", "efibootmgr", "os-prober",
-        "rpm-ostree", "timeout"].contains(&name) { return None }
+        "rpm-ostree", "timeout", "findmnt", "mount", "restorecon"].contains(&name) { return None }
     ["/usr/sbin", "/usr/bin", "/sbin", "/bin"].iter()
         .map(|d| Path::new(d).join(name))
         .find(|p| p.is_file())
@@ -52,7 +53,12 @@ pub fn profile() -> Profile {
     let target = family.target(efi);
     // symlink_metadata does not follow a protected Bazzite grub.cfg.
     let target_exists = !target.is_empty() && fs::symlink_metadata(target).is_ok();
-    let generator_exists = program_path(family.generator()).is_some();
+    let generator_exists = if family == Family::FedoraAtomic {
+        fs::read_to_string(target).is_ok_and(|s| core::atomic_hook_valid(&s))
+            && Path::new("/boot/loader/entries").is_dir()
+            && ["findmnt", "mount", "restorecon", "grub2-script-check"].iter().all(|n| program_path(n).is_some())
+            && run_capture("findmnt", &["-n", "-M", "/boot", "-o", "FSTYPE"]).is_some_and(|s| s.trim() == "ext4")
+    } else { program_path(family.generator()).is_some() };
     core::profile_from_evidence(&info, family, efi, bootloader, target_exists, generator_exists)
 }
 
@@ -225,9 +231,14 @@ pub fn deployments() -> Vec<String> {
 
 pub fn inspect() -> Snapshot {
     let p = profile();
-    let config = core::parse_grub_config(&fs::read_to_string(CONFIG).unwrap_or_default());
+    let config = if p.family == Family::FedoraAtomic {
+        core::atomic_config(&fs::read_to_string(ATOMIC_CONFIG).unwrap_or_default())
+    } else { core::parse_grub_config(&fs::read_to_string(CONFIG).unwrap_or_default()) };
+    let themes = if p.family == Family::FedoraAtomic {
+        scan_themes_from_roots(&[Path::new("/boot/grub2/themes")], config.get("GRUB_THEME").map(String::as_str))
+    } else { scan_themes() };
     Snapshot {
-        themes: scan_themes(),
+        themes,
         config,
         systems: scan_systems(),
         backups: scan_backups(p.family),

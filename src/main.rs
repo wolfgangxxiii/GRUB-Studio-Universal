@@ -250,6 +250,7 @@ fn apply_probe(s: &mut StudioState, raw: &str, deep: bool, preserve_drafts: bool
                 s.snapshot.profile.reasons = if reason.is_empty() { vec![] } else { vec![(*reason).to_string()] };
                 s.snapshot.profile.family = match *family {
                     "bazzite" => core::Family::Bazzite, "fedora" => core::Family::Fedora,
+                    "fedora-atomic" => core::Family::FedoraAtomic,
                     "debian" => core::Family::Debian, "suse" => core::Family::Suse,
                     "arch" => core::Family::Arch, _ => core::Family::ReadOnly,
                 };
@@ -273,6 +274,7 @@ fn apply_probe(s: &mut StudioState, raw: &str, deep: bool, preserve_drafts: bool
     if !deep {
         if !profile_received { return Err("Incomplete privileged scan (missing system profile)".into()); }
         for theme in previously_found {
+            if s.snapshot.profile.family == core::Family::FedoraAtomic && !core::atomic_theme_path(&theme.path) { continue; }
             if !s.snapshot.themes.iter().any(|other| other.path==theme.path) {
                 s.snapshot.themes.push(theme);
             }
